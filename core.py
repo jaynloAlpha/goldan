@@ -156,9 +156,14 @@ def get_usdcny_spot() -> float | None:
 
 
 # ---------------------------------------------------------------- history
-def yahoo_hist(symbol: str, rng: str = "5y") -> pd.DataFrame:
-    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
-           f"{urllib.parse.quote(symbol, safe='')}?interval=1d&range={rng}")
+def yahoo_hist(symbol: str, rng: str = "5y", period1: int | None = None) -> pd.DataFrame:
+    if period1:
+        url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+               f"{urllib.parse.quote(symbol, safe='')}?interval=1d"
+               f"&period1={period1}&period2={int(time.time())}")
+    else:
+        url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+               f"{urllib.parse.quote(symbol, safe='')}?interval=1d&range={rng}")
     j = json.loads(http_get(url, timeout=12))
     res = j["chart"]["result"][0]
     ts = res.get("timestamp") or []
@@ -231,6 +236,95 @@ def rate_model(gold: pd.DataFrame, tnx: pd.DataFrame, be: float):
     return clamp(50 - 25 * z), float(z), fair, mode, ser
 
 
+CPI_ANNUAL = {
+    1999: 166.6, 2000: 172.2, 2001: 177.1, 2002: 179.9, 2003: 184.0,
+    2004: 188.9, 2005: 195.3, 2006: 201.6, 2007: 207.3, 2008: 215.3,
+    2009: 214.5, 2010: 218.1, 2011: 224.9, 2012: 229.6, 2013: 233.0,
+    2014: 236.7, 2015: 237.0, 2016: 240.0, 2017: 245.1, 2018: 251.1,
+    2019: 255.7, 2020: 258.8, 2021: 270.9, 2022: 292.7, 2023: 304.7,
+    2024: 313.7, 2025: 324.1, 2026: 339.4,
+}
+
+
+def _cpi_fallback() -> pd.Series:
+    """BLS 不可用时用年度均值插值（误差 <0.5%，只影响锚的绝对水平）。"""
+    idx = pd.date_range("1999-01-31", "2026-12-31", freq="ME")
+    pts = pd.Series({pd.Timestamp(y, 7, 1): v for y, v in CPI_ANNUAL.items()})
+    return pts.reindex(pts.index.union(idx)).interpolate("time").reindex(idx)
+
+
+def cpi_series(start_year: int = 2015) -> pd.Series:
+    cache = Path(__file__).with_name("data") / "cpi.json"
+    if cache.exists() and time.time() - cache.stat().st_mtime < 45 * 86400:
+        try:
+            raw = json.loads(cache.read_text())
+            s = pd.Series({pd.Timestamp(k): v for k, v in raw.items()}).sort_index()
+            if len(s) > 60:
+                return s[s.index >= f"{start_year}-01-01"]
+        except Exception:  # noqa: BLE001
+            pass
+    out: dict = {}
+    try:
+        y = start_year
+        while y <= 2026:
+            end = min(y + 9, 2026)
+            url = ("https://api.bls.gov/publicAPI/v2/timeseries/data/CUUR0000SA0"
+                   f"?startyear={y}&endyear={end}")
+            j = json.loads(http_get(url, timeout=20))
+            if "Results" not in j:
+                raise RuntimeError(str(j.get("message")))
+            for row in j["Results"]["series"][0]["data"]:
+                try:
+                    v = float(row["value"])
+                except (TypeError, ValueError):
+                    continue
+                out[pd.Timestamp(int(row["year"]), int(row["period"][1:]), 1)] = v
+            y = end + 1
+        s = pd.Series(out).sort_index()
+        s.index = s.index + pd.offsets.MonthEnd(0)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({d.strftime("%Y-%m-%d"): v for d, v in s.items()}))
+        return s
+    except Exception:  # noqa: BLE001
+        return _cpi_fallback()
+
+
+def score_frame(gold: pd.Series, tnx: pd.Series, cpi: pd.Series,
+                aisc_map: dict, w: dict) -> pd.DataFrame:
+    """v2：两个锚用历史分位，利率分量用动量方向。"""
+    df = pd.DataFrame({"gold": gold}).join(tnx.rename("tnx"), how="left")
+    df["tnx"] = df["tnx"].ffill()
+    df["cpi"] = cpi.reindex(df.index, method="ffill")
+    df = df.dropna(subset=["gold", "tnx", "cpi"])
+    df["cpi_yoy"] = cpi.pct_change(12).reindex(df.index, method="ffill") * 100
+    df["anchor"] = 850.0 * df["cpi"] / 77.8
+    df["ratio"] = df["gold"] / df["anchor"]
+    df["A"] = 100 * (1 - df["ratio"].rolling(2520, min_periods=1260).rank(pct=True))
+
+    aisc = pd.Series([aisc_map.get(str(y)) for y in df.index.year], index=df.index)
+    df["aisc"] = aisc.ffill().bfill()
+    df["cratio"] = df["gold"] / df["aisc"]
+    df["B"] = 100 * (1 - df["cratio"].rolling(2520, min_periods=1260).rank(pct=True))
+    df[["A", "B"]] = df[["A", "B"]].fillna(50)
+
+    wdf = df.resample("W").last().dropna(subset=["gold", "tnx", "cpi_yoy"])
+    wdf = wdf[wdf["gold"] > 0]
+    zs = []
+    for i in range(160, len(wdf)):
+        win = wdf.iloc[i - 156:i + 1]
+        x = win["tnx"].to_numpy() - win["cpi_yoy"].to_numpy()
+        yv = np.log(win["gold"].to_numpy())
+        b, a = np.polyfit(x, yv, 1)
+        r = yv - (a + b * x)
+        sd = r.std() or 1e-9
+        zs.append((wdf.index[i], (r[-1] - r.mean()) / sd))
+    df["z"] = pd.Series(dict(zs)).reindex(df.index, method="ffill")
+    df["C"] = np.clip(50 + 25 * df["z"], 0, 100)
+    df["V"] = (w["real_anchor"] * df["A"] + w["cost"] * df["B"]
+               + w["rate_residual"] * df["C"])
+    return df
+
+
 # ---------------------------------------------------------------- build
 def build(cfg: dict, store=None, interval: int = 30) -> dict:
     now = datetime.now(CN_TZ)
@@ -297,33 +391,80 @@ def build(cfg: dict, store=None, interval: int = 30) -> dict:
     corr_ser = rr["g"].rolling(60).corr(rr["d"]).tail(250)
     dxy_tail = dxy_df["close"].tail(250)
 
-    s_anchor = interp(cfg["bands"]["real_anchor"], price / A["cpi_adjusted_1980_peak"])
-    s_cost = interp(cfg["bands"]["cost"], price / A["aisc_usd"])
-    s_rate, z_resid, fair, mode, z_ser = rate_model(gold, tnx_df, A["breakeven_10y"])
+    W = cfg["weights"]
+    aisc_map = dict(cfg.get("aisc_history", {}))
+    aisc_map[str(datetime.now(CN_TZ).year)] = float(A["aisc_usd"])
+    g10 = cached("gold10", 600, lambda: yahoo_hist(
+        "GC=F", period1=int(time.time()) - 11 * 365 * 86400))
+    t10 = cached("tnx10", 600, lambda: yahoo_hist(
+        "^TNX", period1=int(time.time()) - 11 * 365 * 86400)).copy()
+    if float(t10["close"].iloc[-1]) > 20:
+        t10["close"] = t10["close"] / 10.0
+    cpi = cached("cpi", 86400, cpi_series)
+    sf = score_frame(g10["close"], t10["close"], cpi, aisc_map, W)
+
+    anchor_now = 850.0 * float(cpi.iloc[-1]) / 77.8
+    ratio_now = price / anchor_now
+    a_frac = float((sf["ratio"].tail(2520) <= ratio_now).mean())
+    s_anchor = clamp(100 * (1 - a_frac))
+
+    aisc_now = float(A["aisc_usd"])
+    cr_now = price / aisc_now
+    c_frac = float((sf["cratio"].tail(2520) <= cr_now).mean())
+    s_cost = clamp(100 * (1 - c_frac))
+
+    z_last = float(sf["z"].iloc[-1]) if not pd.isna(sf["z"].iloc[-1]) else 0.0
+    s_rate = clamp(50 + 25 * z_last)
+    real_now = float(sf["tnx"].iloc[-1] - sf["cpi_yoy"].iloc[-1])
+
+    ww = sf.resample("W").last().dropna(subset=["gold", "tnx", "cpi_yoy"]).tail(157)
+    xw = ww["tnx"].to_numpy() - ww["cpi_yoy"].to_numpy()
+    yw = np.log(ww["gold"].to_numpy())
+    b_fit, a_fit = np.polyfit(xw, yw, 1)
+    pred = a_fit + b_fit * xw
+    ss_res = float(((yw - pred) ** 2).sum())
+    ss_tot = float(((yw - yw.mean()) ** 2).sum()) or 1e-9
+    r2 = 1 - ss_res / ss_tot
+    fair = float(np.exp(a_fit + b_fit * real_now))
+
     s_cb = interp(cfg["bands"]["cb"], A["cb_monthly_tonnes"])
     adj = 3.0 if A["cb_monthly_tonnes"] >= 80 else (-3.0 if A["cb_monthly_tonnes"] <= 40 else 0.0)
 
-    W = cfg["weights"]
     v = clamp(W["real_anchor"] * s_anchor + W["cost"] * s_cost +
               W["rate_residual"] * s_rate + adj)
-    zone, color, action = zone_of(cfg, v)
 
-    rep.update({"score": v, "zone": zone, "color": color, "action": action,
+    rep.update({"score": v,
                 "factors": {
-                    "real_anchor": {"ratio": price / A["cpi_adjusted_1980_peak"], "score": s_anchor},
-                    "cost": {"ratio": price / A["aisc_usd"], "score": s_cost},
-                    "rate": {"z": z_resid, "score": s_rate, "fair": fair, "mode": mode},
+                    "real_anchor": {"ratio": ratio_now, "score": s_anchor, "pct": a_frac * 100},
+                    "cost": {"ratio": cr_now, "score": s_cost, "pct": c_frac * 100},
+                    "rate": {"z": z_last, "score": s_rate, "fair": fair, "mode": "动量"},
                     "cb": {"tonnes": A["cb_monthly_tonnes"], "score": s_cb, "adj": adj},
-                }})
+                },
+                "fit": {"b": float(b_fit), "a": float(a_fit), "r2": r2,
+                        "n": int(len(ww)), "real_now": real_now,
+                        "fair": fair, "anchor_now": anchor_now},
+                "calib": {"quantiles": [float(q) for q in
+                                        sf["V"].quantile([0.1, 0.25, 0.5, 0.75, 0.9])],
+                          "n": int(len(sf)),
+                          "from": sf.index[0].strftime("%Y-%m-%d"),
+                          "median": float(sf["V"].median())}})
 
-    # 触发价
+    # --- 分位阈值 → 价格阶梯
+    rs = np.sort(sf["ratio"].tail(2520).to_numpy())
+    cs = np.sort(sf["cratio"].tail(2520).to_numpy())
+
+    def A_p(p: float) -> float:
+        return 100 * (1 - np.searchsorted(rs, p / anchor_now) / len(rs))
+
+    def B_p(p: float) -> float:
+        return 100 * (1 - np.searchsorted(cs, p / aisc_now) / len(cs))
+
     def v_at(p: float) -> float:
-        return clamp(W["real_anchor"] * interp(cfg["bands"]["real_anchor"], p / A["cpi_adjusted_1980_peak"]) +
-                     W["cost"] * interp(cfg["bands"]["cost"], p / A["aisc_usd"]) +
+        return clamp(W["real_anchor"] * A_p(p) + W["cost"] * B_p(p) +
                      W["rate_residual"] * s_rate + adj)
 
     def solve(target: float):
-        lo, hi = 500.0, 20000.0
+        lo, hi = 300.0, 30000.0
         if v_at(lo) < target or v_at(hi) > target:
             return None
         for _ in range(80):
@@ -334,33 +475,40 @@ def build(cfg: dict, store=None, interval: int = 30) -> dict:
                 hi = mid
         return (lo + hi) / 2
 
-    THS = [75, 65, 55, 45, 35, 25]
-    PS = {t: solve(t) for t in THS}
-    add_px, trim_px = PS.get(55), PS.get(45)
+    qs = [float(q) for q in sf["V"].quantile([0.90, 0.75, 0.50, 0.25, 0.10])]
+    reach = [(q, solve(q)) for q in qs]
+    reach = [(q, p) for q, p in reach if p is not None]
+    add_px = next((p for q, p in reach if q == qs[2]), None)
+    trim_px = next((p for q, p in reach if q == qs[3]), None)
     rep["add_price"], rep["trim_price"] = add_px, trim_px
     rep["add_gap"] = (add_px / price - 1) * 100 if add_px else None
     rep["trim_gap"] = (trim_px / price - 1) * 100 if trim_px else None
 
-    ACT = {75: ("重仓买入", "80–100%", "#15803d"),
-           65: ("买入", "60–80%", "#16a34a"),
-           55: ("加仓", "50–60%", "#65a30d"),
-           45: ("持有", "35–50%", "#ca8a04"),
-           35: ("减仓", "20–35%", "#ea580c"),
-           25: ("卖出", "10–20%", "#dc2626")}
+    names = ["重仓买入", "买入", "加仓", "持有", "减仓"]
+    poss = ["80–100%", "60–80%", "45–60%", "30–45%", "15–30%"]
+    cols = ["#15803d", "#16a34a", "#65a30d", "#ca8a04", "#ea580c"]
     ladder = []
-    avail = [(t, PS[t]) for t in THS if PS[t] is not None]
-    if avail:
-        first_t, first_p = avail[0]
-        ladder.append({"lo": None, "hi": first_p, "action": "重仓买入",
-                       "pos": "80–100%", "color": "#15803d", "score": f"≥{first_t}"})
-        for (t, p), (nt, np_) in zip(avail, avail[1:]):
-            act, pos, col = ACT[nt]
-            ladder.append({"lo": p, "hi": np_, "action": act, "pos": pos,
-                           "color": col, "score": f"{nt}–{t}"})
-        t_last, p_last = avail[-1]
-        ladder.append({"lo": p_last, "hi": None, "action": "清仓", "pos": "0–10%",
-                       "color": "#dc2626", "score": f"<{t_last}"})
+    prev = None
+    for i, (q, p) in enumerate(reach):
+        ladder.append({"lo": prev, "hi": p, "action": names[min(i, 4)],
+                       "pos": poss[min(i, 4)], "color": cols[min(i, 4)],
+                       "score": f"P{int(q * 100)}", "v_hi": q})
+        prev = p
+    ladder.append({"lo": prev, "hi": None, "action": "清仓", "pos": "0–10%",
+                   "color": "#b91c1c", "score": "低于 P10", "v_hi": 0.0})
     rep["ladder"] = ladder
+
+    cur = next((z for z in ladder
+                if (z["lo"] is None or price >= z["lo"]) and
+                   (z["hi"] is None or price < z["hi"])), None)
+    rep["add_price"] = cur["lo"] if cur else None
+    rep["trim_price"] = cur["hi"] if cur else None
+    rep["add_gap"] = (rep["add_price"] / price - 1) * 100 if rep["add_price"] else None
+    rep["trim_gap"] = (rep["trim_price"] / price - 1) * 100 if rep["trim_price"] else None
+    rep["action"] = cur["action"] if cur else "持有"
+    rep["color"] = cur["color"] if cur else "#ca8a04"
+    rep["zone"] = rep["action"]
+
 
     # 沪金 / 汇率
     rep["shfe"] = shfe
@@ -376,9 +524,11 @@ def build(cfg: dict, store=None, interval: int = 30) -> dict:
         "dates": [d.strftime("%m-%d") for d in tail.index],
         "price": [round(float(v), 1) for v in tail],
         "ma": [None if pd.isna(ma.get(d)) else round(float(ma.get(d)), 1) for d in tail.index],
-        "anchor": [round(float(v) / A["cpi_adjusted_1980_peak"], 4) for v in tail],
-        "cost": [round(float(v) / A["aisc_usd"], 4) for v in tail],
-        "rate": z_ser,
+        "anchor": [round(float(v), 1) for v in sf["A"].tail(250)],
+        "cost": [round(float(v), 1) for v in sf["B"].tail(250)],
+        "anchor_dates": [d.strftime("%m-%d") for d in sf.tail(250).index],
+        "rate": [[d.strftime("%Y-%m-%d"), round(float(z), 3)]
+                 for d, z in sf["z"].dropna().tail(60).items()],
         "cb": (store.slow_series("cb_tonnes", 24) if store else []),
         "dxy": [round(float(v), 2) for v in dxy_tail],
         "corr": [None if pd.isna(v) else round(float(v), 3) for v in corr_ser],

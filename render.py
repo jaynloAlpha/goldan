@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import date
+from pathlib import Path
 
 CSS = r"""
 *{box-sizing:border-box;margin:0;padding:0}
@@ -51,6 +52,9 @@ table{width:100%;border-collapse:collapse}
 .tt{position:fixed;display:none;z-index:99;background:#1b2531;border:1px solid #2a3644;color:#e6edf3;font-size:11.5px;padding:4px 8px;border-radius:6px;pointer-events:none;white-space:nowrap}
 .fx{font-size:12px;color:#9aa4b2;line-height:2.05}
 .fx code{color:#e6edf3;background:#131b24;padding:1px 5px;border-radius:4px;font-size:11.5px}
+.ev{width:100%;border-collapse:collapse;font-size:11.5px;margin-top:6px}
+.ev th{text-align:left;color:#6b7280;font-weight:500;padding:5px 6px;border-bottom:1px solid #1a232e}
+.ev td{padding:5px 6px;border-bottom:1px solid #121a23;color:#c9d1d9}
 .an{color:#c9d1d9;font-size:12.5px}
 .av{font-size:15px;font-weight:650;font-variant-numeric:tabular-nums}
 .ab{height:6px;border-radius:4px;background:linear-gradient(90deg,#16a34a33,#ca8a0433,#dc262633);position:relative}
@@ -318,19 +322,19 @@ def _anchors(r):
         return f'<span class="chip">{label} <i class="{cls}">{m} 个月前</i></span>'
 
     specs = [
-        ("实际价格锚", f["real_anchor"]["ratio"], "×", 0.6, 1.4, f["real_anchor"]["score"],
-         f"1980 泡沫顶折算 {A['cpi_adjusted_1980_peak']:,}",
+        ("实际价格锚", f["real_anchor"]["ratio"], "×", 0.5, 1.3, f["real_anchor"]["score"],
+         f"历史分位 {f['real_anchor']['pct']:.0f}% · 1980 泡沫顶折算 {A['cpi_adjusted_1980_peak']:,}",
          cd_price
          + chips("现货金价")
          + pchip(f"CPI {A.get('cpi_asof', '')}", A.get("cpi_asof"), 18),
-         ser["anchor"], 1.0),
+         ser["anchor"], 50.0),
         ("成本锚", f["cost"]["ratio"], "×", 1.1, 2.6, f["cost"]["score"],
-         f"矿山全维持成本 {A['aisc_usd']:,}",
+         f"历史分位 {f['cost']['pct']:.0f}% · 矿山全维持成本 {A['aisc_usd']:,}",
          cd_price
          + chips("现货金价")
          + pchip(f"AISC {A['aisc_asof']}", A["aisc_asof"], 5),
-         ser["cost"], 1.9),
-        ("利率模型", f["rate"]["z"], "z", -2.0, 2.0, f["rate"]["score"],
+         ser["cost"], 50.0),
+        ("利率动量", f["rate"]["z"], "z", -2.0, 2.0, f["rate"]["score"],
          f"公允价 {f['rate']['fair']:,.0f}（实际利率 {r['real_yield']:.2f}%）",
          cd_rate
          + chips("10Y 名义利率")
@@ -343,7 +347,7 @@ def _anchors(r):
         verdict = "便宜" if score >= 60 else ("中性" if score >= 40 else "偏贵")
         vc = "#16a34a" if score >= 60 else ("#ca8a04" if score >= 40 else "#dc2626")
         shown = f"{val:+.2f}" if unit == "z" else f"{val:.2f}"
-        dates_for = [d for d, _ in ser["rate"]] if name == "利率模型" else ser["dates"]
+        dates_for = [d for d, _ in ser["rate"]] if name == "利率动量" else ser.get("anchor_dates", ser["dates"])
         out.append(f'''<div class="arow">
   <div class="an">{name}</div><div class="av">{shown}</div>
   <div><div class="ab"><i style="left:{pct:.0f}%"></i></div>
@@ -418,6 +422,37 @@ def _formula(cfg):
 </div>'''
 
 
+def _evidence():
+    p = Path(__file__).with_name("backtest.json")
+    if not p.exists():
+        return '<div class="fx">尚未生成回测结果，运行 <code>python backtest.py</code></div>'
+    d = json.loads(p.read_text(encoding="utf-8"))
+    ic, qs, fit, cal = d["ic"], d["quintiles"], d["fit"], d["calib"]
+    rows = "".join(
+        f"<tr><td>{name}</td>" +
+        "".join(f"<td>{ic[key][str(h)]:+.3f}</td>" for h in (63, 126, 252)) + "</tr>"
+        for key, name in [("V", "综合分"), ("A", "价格锚"), ("B", "成本锚"), ("C", "利率动量")])
+    qrows = "".join(f"<tr><td>Q{q['q']}</td><td>{q['n']}</td><td>{q['v']}</td>"
+                    f"<td>{q['fwd']:+.1f}%</td></tr>" for q in qs)
+    return f'''<div class="fx">
+<div style="color:#8b949e">样本 {d['range'][0]} ~ {d['range'][1]} · {d['n']} 个交易日 · 分位按滚动 10 年计算（无前视）</div>
+<table class="ev"><thead><tr><th>指标</th><th>3 月 IC</th><th>6 月 IC</th><th>12 月 IC</th></tr></thead>
+<tbody>{rows}</tbody></table>
+<div style="margin-top:14px;color:#8b949e">按综合分五分组，未来 12 个月平均收益</div>
+<table class="ev"><thead><tr><th>组</th><th>样本</th><th>V 均值</th><th>12 月收益</th></tr></thead>
+<tbody>{qrows}</tbody></table>
+<div style="margin-top:14px">
+拟合：ln(金价) = {fit['a']:.3f} + ({fit['b']:.3f}) × 实际利率 · R² = {fit['r2']:.3f} · {fit['window']} · n={fit['n']}<br>
+阈值：V 分位 P10 {cal['p10']} / P50 {cal['p50']} / P90 {cal['p90']} · V≥60 占 {cal['share_ge60']}%<br>
+当前：V {d['now']['V']}（价格分位 {d['now']['A']} · 成本分位 {d['now']['B']} · 利率动量 {d['now']['C']}）
+</div>
+<div style="margin-top:12px;color:#5b6673;font-size:11px">
+结论：综合分与未来收益正相关（12 月 IC {ic['V']['252']:+.2f}），但拆分看，贡献主要来自利率动量（{ic['C']['252']:+.2f}），
+价格锚单独是 {ic['A']['252']:+.2f}。也就是说这个分数更像“动量+估值”的混合体，不是纯价值锚。
+</div>
+</div>'''
+
+
 def render_html(r, cfg):
     price = r["spot"]["price"]
     ladder = r.get("ladder", [])
@@ -430,7 +465,7 @@ def render_html(r, cfg):
     add, trim = r.get("add_price"), r.get("trim_price")
     add_gap, trim_gap = r.get("add_gap"), r.get("trim_gap")
 
-    why = {"重仓买入": "价格已进入低估区，安全边际足够",
+    why = {"重仓买入": "价格已进入历史最低分位，安全边际足够",
            "买入": "价格偏低，可以建仓",
            "加仓": "价格回到便宜区，适合加仓",
            "持有": "不上不下，拿着等，不加不减",
@@ -484,8 +519,8 @@ def render_html(r, cfg):
   <div class="hpd">{delta_txt}</div>
   <div class="hrow">
     <div><span>现价</span><b>{price:,.0f}</b></div>
-    <div><span>加仓触发</span><b class="g">{add_txt}</b></div>
-    <div><span>减仓触发</span><b class="r">{trim_txt}</b></div>
+    <div><span>区间下沿</span><b class="g">{add_txt}</b></div>
+    <div><span>区间上沿</span><b class="r">{trim_txt}</b></div>
     <div><span>估值分</span><b>{r['score']:.0f}</b></div>
   </div>
 </div>
@@ -512,14 +547,19 @@ def render_html(r, cfg):
 </div>
 
 <details class="panel">
+  <summary>历史依据 · 回测与拟合（点开）</summary>
+  {_evidence()}
+</details>
+
+<details class="panel">
   <summary>锚定判定公式（点开）</summary>
   {_formula(cfg)}
 </details>
 
 <div class="note">
 数据：{src_txt}<br>
-估值分 = 0.45×实际价格锚 + 0.30×成本锚 + 0.25×利率模型，央行 ±3 分。
-仅供决策参考，非投资建议。
+估值分 = 0.40×价格分位 + 0.20×成本分位 + 0.40×利率动量，央行 ±3 分。
+价格/成本分位按滚动 10 年计算，分位越高越便宜。仅供决策参考，非投资建议。
 </div>
 </div>
 <div class="tt" id="tt"></div>
