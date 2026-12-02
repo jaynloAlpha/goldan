@@ -1,0 +1,16 @@
+[Unit]
+Description=Gold Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=gold
+WorkingDirectory=/opt/gold-monitor
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Shanghai
+ExecStart=/opt/gold-monitor/.venv/bin/python app.py --serve --host 127.0.0.1 --port 8080 --watch 30
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

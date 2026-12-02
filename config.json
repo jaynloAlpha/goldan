@@ -1,0 +1,44 @@
+{
+  "anchors": {
+    "cpi_adjusted_1980_peak": 3708,
+    "cpi_note": "1980-01 高点 850 美元 × CPI-U(339.41/77.8)",
+    "cpi_asof": "2026-11",
+    "aisc_usd": 1930,
+    "aisc_asof": "2026-Q2",
+    "aisc_source": "World Gold Council",
+    "cb_monthly_tonnes": 85,
+    "cb_asof": "2026-10",
+    "cb_source": "WGC / IMF IFS",
+    "breakeven_10y": 2.35,
+    "shfe_symbol": "au2612"
+  },
+  "weights": {
+    "real_anchor": 0.45,
+    "cost": 0.30,
+    "rate_residual": 0.25
+  },
+  "bands": {
+    "real_anchor": [[0.60, 100], [0.75, 85], [0.90, 65], [1.00, 50], [1.15, 30], [1.30, 10]],
+    "cost": [[1.10, 100], [1.30, 90], [1.60, 75], [1.90, 50], [2.20, 25], [2.50, 5]],
+    "cb": [[30, 30], [40, 40], [60, 55], [80, 70], [100, 85]]
+  },
+  "zones": [
+    [75, "深度低估", "#16a34a", "分批建仓（3–4 批）"],
+    [60, "低估", "#65a30d", "定投 / 加一批"],
+    [40, "中性", "#ca8a04", "持有，不加仓"],
+    [25, "高估", "#ea580c", "减一批 / 停止加仓"],
+    [0, "泡沫", "#dc2626", "减至底仓"]
+  ],
+  "triggers": { "add": 55, "trim": 45 },
+  "notify": {
+    "enabled": false,
+    "channel": "bark",
+    "bark_key": "",
+    "ntfy_topic": "",
+    "ntfy_server": "https://ntfy.sh",
+    "webhook_url": "",
+    "webhook_type": "wecom",
+    "imessage_to": "",
+    "cooldown_min": 60
+  }
+}
