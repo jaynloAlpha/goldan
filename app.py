@@ -23,32 +23,30 @@ ROOT = Path(__file__).resolve().parent
 
 
 def console(r: dict) -> str:
-    add = f"{r['add_price']:,.0f} ({r['add_gap']:+.1f}%)" if r.get("add_price") else "n/a"
-    trim = f"{r['trim_price']:,.0f} ({r['trim_gap']:+.1f}%)" if r.get("trim_price") else "n/a"
+    f = r["factors"]
+    structural = f.get("official_intensity") or {}
+    gld = f.get("gld_flow") or {}
+    fmt = render.fmt
     lines = [
-        f"黄金定价监控   {r['ts']} CST",
+        f"黄金估值监控   {r['ts']} 北京时间",
         "=" * 60,
-        f"现价       {r['spot']['price']:>9,.1f} USD/oz   {r['spot']['chg']:+.2f}%   "
-        f"多源偏差 {r['spot']['dev']:.2f}%",
+        f"现货       {r['spot']['price']:,.2f} USD/oz  {r['spot']['chg']:+.2f}%",
+        f"GC=F       {r['valuation_quote']['price']:,.2f} USD/oz · {r['valuation_quote']['date']}",
+        f"估值分     {fmt(r['score'], '.1f')} / 100 · {r['zone']}",
+        f"12月动量   {fmt(f['momentum']['return_pct'], '+.1f', '%')}",
+        f"现货等值区间  下沿 {fmt(r.get('add_price'), ',.2f')} / 上沿 {fmt(r.get('trim_price'), ',.2f')} USD/oz",
+        f"10Y TIPS   {fmt(r.get('real_yield'), '.2f', '%')} · 观测日 {r.get('real_yield_asof') or '缺失'}",
+        f"央行净购金/矿产金  {fmt(structural.get('pct'), '.1f', '%')} · "
+        f"{structural.get('period', '缺失')} · 发布日 {structural.get('available_date', '缺失')}",
+        f"GLD 季度净申赎  {fmt(gld.get('pct'), '+.2f', '%')} · "
+        f"季度末 {gld.get('period', '缺失')} · SEC 申报日 {gld.get('filed', '缺失')}",
+        f"金价/AISC  {fmt(f['cost'].get('ratio'), '.2f', ' 倍')} · {f['cost'].get('asof') or '缺失'}",
+        f"央行月度报告净购金  {fmt(f['cb'].get('tonnes'), '.1f', ' 吨')} · {f['cb'].get('asof') or '缺失'}",
+        f"美元指数   {r['dxy']:.2f} · 60 日 {r['dxy_60d']:+.1f}%",
+        f"10Y 名义   {r['tnx']:.2f}% · 200 日黄金均价 {r['ma200']:,.0f} USD/oz",
     ]
     if "implied_cny_g" in r:
-        line = f"沪金折算   {r['implied_cny_g']:>9,.1f} 元/克"
-        if "shfe_premium" in r:
-            line += f"   期货溢价 {r['shfe_premium']:+.2f}%"
-        lines.append(line)
-    lines += [
-        f"美元指数   {r['dxy']:>9.2f}          60 日 {r['dxy_60d']:+.1f}%",
-        f"10Y 名义   {r['tnx']:>9.2f}%         实际利率 {r['real_yield']:.2f}%",
-        f"200MA      {r['ma200']:>9,.0f}         偏离 {r['above_ma200']:+.1f}%",
-        f"AISC       {r['factors']['cost']['ratio']:>9.2f}×",
-        f"央行购金   {r['factors']['cb']['tonnes']:>9} 吨/月",
-        "-" * 60,
-        f"估值分     {r['score']:>9.1f} / 100   {r['zone']}",
-        f"结论       {r['action']}",
-        f"加仓触发   {add}",
-        f"减仓触发   {trim}",
-        f"利率公允价 {r['factors']['rate']['fair']:>9,.0f} USD/oz",
-    ]
+        lines.append(f"现货折算   {r['implied_cny_g']:.2f} 元/克")
     for s in r["sources"]:
         if not s["items"]:
             continue

@@ -94,10 +94,12 @@ def evaluate(cfg: dict, store, rep: dict) -> list[str]:
 
     price = rep["spot"]["price"]
     add, trim = rep.get("add_price"), rep.get("trim_price")
-    base = (f"现价 {price:,.0f} 美元 · 估值 {rep['score']:.0f} 分 · 目标仓位 "
-            f"{(rep.get('ladder') or [{}])[0].get('pos', '')}")
-    fire("action", rep["action"], f"黄金：{rep['action']}",
-         f"{base}\n加仓 {add or 0:,.0f} / 减仓 {trim or 0:,.0f}")
+    if rep.get("score") is not None:
+        low = f"{add:,.2f}" if add is not None else "无下沿"
+        high = f"{trim:,.2f}" if trim is not None else "无上沿"
+        body = (f"现货 {price:,.2f} 美元/盎司 · 估值 {rep['score']:.1f} 分"
+                f"\n按当前基差折算，现货区间 {low} 至 {high}")
+        fire("valuation_v3", rep["zone"], f"黄金估值 · {rep['zone']}", body)
 
     bad = [s for s in rep.get("sources", [])
            if len(s["items"]) > 1 and s["dev"] > s["tol"]]

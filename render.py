@@ -1,8 +1,8 @@
-"""HTML 渲染：一页只回答两个问题——现在做什么、什么价位做什么。"""
+"""黄金估值、价格趋势与样本外检验的静态看板。"""
 from __future__ import annotations
 
 import json
-from datetime import date
+from html import escape
 from pathlib import Path
 
 CSS = r"""
@@ -27,7 +27,7 @@ h1{font-size:17px;font-weight:650;letter-spacing:.4px}
 .g{color:#16a34a}.r{color:#dc2626}
 .phead{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px}
 .ptitle{font-size:13px;font-weight:600;color:#c9d1d9}
-.pnote{font-size:11px;color:#5b6673}
+.pnote{font-size:11px;color:#8a96a5}
 table{width:100%;border-collapse:collapse}
 .lad td{padding:9px 8px;border-top:1px solid #141c26;font-size:13px}
 .lad tr:first-child td{border-top:0}
@@ -60,7 +60,7 @@ table{width:100%;border-collapse:collapse}
 .ab{height:6px;border-radius:4px;background:linear-gradient(90deg,#16a34a33,#ca8a0433,#dc262633);position:relative}
 .ab i{position:absolute;top:-3px;width:3px;height:12px;border-radius:2px;background:#e6edf3;transform:translateX(-50%)}
 .aj{font-size:11.5px;text-align:right;font-weight:600}
-.note{color:#5b6673;font-size:11px;line-height:1.9;padding-top:4px}
+.note{color:#8a96a5;font-size:11px;line-height:1.9;padding-top:4px}
 .note a{color:#58a6ff;text-decoration:none}
 @media(max-width:640px){
   .ha{font-size:30px}.hrow{gap:18px}
@@ -141,9 +141,11 @@ def _chart(r):
     s = r["series"]
     dates, price = s["dates"], s["price"]
     if len(price) < 20:
-        return ""
+        return '<div class="empty">GC=F 日线不足</div>'
     W, H, L, R, T, B = 880, 300, 52, 74, 12, 26
-    add, trim = r.get("add_price"), r.get("trim_price")
+    basis = r["valuation_quote"]["spot_basis"]
+    add = r["add_price"] / basis if r.get("add_price") is not None else None
+    trim = r["trim_price"] / basis if r.get("trim_price") is not None else None
     lo, hi = min(price), max(price)
     if add:
         lo = min(lo, add)
@@ -168,8 +170,8 @@ def _chart(r):
                       f'height="{max(0, Y(add)-Y(trim)):.1f}" fill="#6b7280" opacity="0.08"/>'))
         bands.append((f'<rect x="{L}" y="{Y(add):.1f}" width="{W-L-R}" '
                       f'height="{max(0, Y(lo)-Y(add)):.1f}" fill="#16a34a" opacity="0.12"/>'))
-        bands.append(f'<text x="{W-R+8}" y="{Y(trim)+16:.1f}" fill="#dc2626" font-size="11">减仓区</text>')
-        bands.append(f'<text x="{W-R+8}" y="{Y(add)-8:.1f}" fill="#16a34a" font-size="11">买入区</text>')
+        bands.append(f'<text x="{W-R+8}" y="{Y(trim)+16:.1f}" fill="#dc2626" font-size="11">区间上沿</text>')
+        bands.append(f'<text x="{W-R+8}" y="{Y(add)-8:.1f}" fill="#16a34a" font-size="11">区间下沿</text>')
 
     grid = []
     for k in range(4):
@@ -209,24 +211,26 @@ def _ladder(r):
     price = r["spot"]["price"]
     cny = r.get("cny") or {}
     conv = (cny.get("price") or 0) / 31.1034768
+    if not r.get("ladder"):
+        return '<div class="empty">需要连续 120 个已知 CPI 和金价的月末观测。</div>'
     rows = []
-    for z in r.get("ladder", []):
+    for z in r["ladder"]:
         lo, hi = z["lo"], z["hi"]
         if lo is None:
-            px = f"≤ {hi:,.0f}"
-            cn = f"≤ {hi*conv:,.0f}" if conv else ""
+            px = f"&lt; {hi:,.2f}"
+            cn = f"&lt; {hi*conv:,.2f}" if conv else ""
         elif hi is None:
-            px = f"≥ {lo:,.0f}"
-            cn = f"≥ {lo*conv:,.0f}" if conv else ""
+            px = f"≥ {lo:,.2f}"
+            cn = f"≥ {lo*conv:,.2f}" if conv else ""
         else:
-            px = f"{lo:,.0f} – {hi:,.0f}"
-            cn = f"{lo*conv:,.0f} – {hi*conv:,.0f}" if conv else ""
+            px = f"[{lo:,.2f}, {hi:,.2f})"
+            cn = f"[{lo*conv:,.2f}, {hi*conv:,.2f})" if conv else ""
         cur = ((lo is None or price >= lo) and (hi is None or price < hi))
         cn_html = f'<div class="pxc">{cn} 元/克</div>' if cn else ""
         rows.append(
             f'<tr class="{"cur" if cur else ""}" style="color:{z["color"]}">'
             f'<td class="px">{px}{cn_html}</td><td class="act" style="color:{z["color"]}">{z["action"]}</td>'
-            f'<td class="pos">{z["pos"]}</td><td class="sc">{z["score"]}</td></tr>')
+            f'<td class="sc">{escape(z["score"])}</td></tr>')
     return ('<table class="lad"><tbody>' + "".join(rows) + "</tbody></table>")
 
 
@@ -260,8 +264,8 @@ def _spark(values, color, ref=None, cid="s", w=760, h=34, pad=2, dates=None, dig
     def Y(v):
         return pad + (h - 2 * pad) * (1 - (v - lo) / (hi - lo))
 
-    pts = [(X(i), Y(v)) for i, v in enumerate(values) if v is not None]
-    line = " ".join(f"{'M' if k == 0 else 'L'} {x:.1f} {y:.1f}" for k, (x, y) in enumerate(pts))
+    line = " ".join(f"{'M' if i == 0 or values[i - 1] is None else 'L'} {X(i):.1f} {Y(v):.1f}"
+                    for i, v in enumerate(values) if v is not None)
     ref_svg = ""
     if ref is not None:
         ry = Y(ref)
@@ -275,88 +279,33 @@ def _spark(values, color, ref=None, cid="s", w=760, h=34, pad=2, dates=None, dig
             f'stroke-linejoin="round" stroke-linecap="round"/></svg>')
 
 
-def _months_since(asof, today):
-    if not asof:
-        return None
-    try:
-        if "Q" in asof:
-            y, q = asof.split("-Q")
-            m = int(q) * 3
-        else:
-            parts = asof.split("-")
-            y, m = parts[0], int(parts[1])
-        d = date(int(y), m, 1)
-        return max(0, (today.year - d.year) * 12 + (today.month - d.month))
-    except Exception:  # noqa: BLE001
-        return None
+def fmt(value, spec=".2f", suffix=""):
+    return f"{value:{spec}}{suffix}" if value is not None else "—"
 
 
-def _anchors(r):
+def _references(r):
     f = r["factors"]
-    A = r["anchors"]
-    S = {x["name"]: x for x in r.get("sources", [])}
-    ser = r["series"]
-
-    def chips(name, extra=""):
-        x = S.get(name) or {}
-        out = []
-        for it in x.get("items", []):
-            t, c = _fresh(it, r["interval"])
-            out.append(f'<span class="chip">{it["src"]} <i class="{c}">{t}</i></span>')
-        if extra:
-            out.append(f'<span class="chip">{extra}</span>')
-        return "".join(out)
-
-    now = date.fromisoformat(r["ts"][:10])
-
-    cd_price = (f'<span class="chip">下次刷新 <b class="cd" data-period="{r["interval"]}" '
-                f'data-updated="{r["updated_epoch"]}">—</b></span>')
-    rate_ts = r["updated_epoch"] - int(r.get("ages", {}).get("tnx", 0) * 1000)
-    cd_rate = f'<span class="chip">下次抓取 <b class="cd" data-period="600" data-updated="{rate_ts}">—</b></span>'
-
-    def pchip(label, asof, limit):
-        m = _months_since(asof, now)
-        if m is None:
-            return f'<span class="chip">{label}</span>'
-        cls = "warn" if m > limit else "ok"
-        return f'<span class="chip">{label} <i class="{cls}">{m} 个月前</i></span>'
-
+    structural = f.get("official_intensity") or {}
+    gld = f.get("gld_flow") or {}
+    publication = structural.get("available_date")
+    cost, cb = f["cost"], f["cb"]
     specs = [
-        ("实际价格锚", f["real_anchor"]["ratio"], "×", 0.5, 1.3, f["real_anchor"]["score"],
-         f"历史分位 {f['real_anchor']['pct']:.0f}% · 1980 泡沫顶折算 {A['cpi_adjusted_1980_peak']:,}",
-         cd_price
-         + chips("现货金价")
-         + pchip(f"CPI {A.get('cpi_asof', '')}", A.get("cpi_asof"), 18),
-         ser["anchor"], 50.0),
-        ("成本锚", f["cost"]["ratio"], "×", 1.1, 2.6, f["cost"]["score"],
-         f"历史分位 {f['cost']['pct']:.0f}% · 矿山全维持成本 {A['aisc_usd']:,}",
-         cd_price
-         + chips("现货金价")
-         + pchip(f"AISC {A['aisc_asof']}", A["aisc_asof"], 5),
-         ser["cost"], 50.0),
-        ("利率动量", f["rate"]["z"], "z", -2.0, 2.0, f["rate"]["score"],
-         f"公允价 {f['rate']['fair']:,.0f}（实际利率 {r['real_yield']:.2f}%）",
-         cd_rate
-         + chips("10Y 名义利率")
-         + f'<span class="chip">盈亏平衡 {A["breakeven_10y"]:.2f}% <i class="man">假设</i></span>',
-         [v for _, v in ser["rate"]], 0.0),
+        ("10 年 TIPS 实际收益率", fmt(r.get("real_yield"), ".2f", "%"),
+         f"{r.get('real_yield_source', '')} · 观测日 {r.get('real_yield_asof') or '缺失'}"),
+        ("央行净购金 / 矿产金", fmt(structural.get("pct"), ".1f", "%"),
+         f"{structural.get('period', '')} · 已发布 {publication} · "
+         f"{fmt(structural.get('cb_tonnes'), ',.1f')} / {fmt(structural.get('mine_tonnes'), ',.1f')} 吨"
+         if publication else "暂无已发布且在有效期内的全年或连续四季记录"),
+        ("GLD 季度净申赎", fmt(gld.get("pct"), "+.2f", "%"),
+         f"季度末 {gld['period']} · SEC 申报日 {gld['filed']}" if gld else "暂无有效的连续两季申报"),
+        ("金价 / 矿山维持成本", fmt(cost.get("ratio"), ".2f", " 倍"),
+         f"AISC {fmt(cost.get('aisc'), ',.0f')} 美元/盎司 · {cost.get('asof') or '缺失'}"),
+        ("央行月度报告净购金", fmt(cb.get("tonnes"), ",.1f", " 吨"),
+         f"报告所属月 {cb.get('asof') or '缺失'}"),
     ]
-    out = []
-    for name, val, unit, lo, hi, score, desc, src_html, series, ref in specs:
-        pct = max(0.0, min(100.0, (val - lo) / (hi - lo) * 100))
-        verdict = "便宜" if score >= 60 else ("中性" if score >= 40 else "偏贵")
-        vc = "#16a34a" if score >= 60 else ("#ca8a04" if score >= 40 else "#dc2626")
-        shown = f"{val:+.2f}" if unit == "z" else f"{val:.2f}"
-        dates_for = [d for d, _ in ser["rate"]] if name == "利率动量" else ser.get("anchor_dates", ser["dates"])
-        out.append(f'''<div class="arow">
-  <div class="an">{name}</div><div class="av">{shown}</div>
-  <div><div class="ab"><i style="left:{pct:.0f}%"></i></div>
-    <div style="font-size:10.5px;color:#5b6673;margin-top:5px">{desc}</div></div>
-  <div class="aj" style="color:{vc}">{verdict}</div>
-  <div class="asrc">{src_html}</div>
-  <div class="aspark">{_spark(series, vc, ref=ref, cid=name[:2], dates=dates_for)}</div>
-</div>''')
-    return "".join(out)
+    rows = [f"<tr><td>{escape(name)}</td><td><b>{escape(value)}</b></td><td>{escape(source)}</td></tr>"
+            for name, value, source in specs]
+    return '<table class="ev"><tbody>' + "".join(rows) + "</tbody></table>"
 
 
 def _cn_chart(r):
@@ -404,163 +353,122 @@ def _cn_chart(r):
 {ticks}
 </svg>'''
 
-
-def _formula(cfg):
-    A = cfg["anchors"]
-
-    def bd(name):
-        return ", ".join(f"{x:.2f}→{y:.0f}" for x, y in cfg["bands"][name])
-
-    return f'''<div class="fx">
-<div><code>V = 0.45·A + 0.30·B + 0.25·C + adj</code></div>
-<div><code>A</code> 实际价格锚 = 插值( P / {A['cpi_adjusted_1980_peak']:,} ; {bd('real_anchor')} )</div>
-<div><code>B</code> 成本锚 = 插值( P / {A['aisc_usd']:,} ; {bd('cost')} )</div>
-<div><code>C</code> 利率模型 = 50 − 25z ; z = 残差 / σ ; 残差 = lnP − (a + b·实际利率)，3 年周度回归，b 不为负时回退 k=0.12</div>
-<div><code>adj</code> 央行购金：≥80 吨/月 +3，≤40 −3</div>
-<div>档位价：对 V = 75/65/55/45/35/25 二分反解 P，得到上方操作阶梯</div>
-<div style="color:#5b6673">实际利率 = 10Y 名义 − 盈亏平衡 {A['breakeven_10y']:.2f}%（假设值）</div>
-</div>'''
+def _evidence_table(title, items, names, contrasts=()):
+    parts = [f"<h3>{title}</h3>"]
+    for horizon, item in items.items():
+        if not item.get("n"):
+            parts.append(f'<p class="note">{horizon} 个月持有期 · 共同样本或训练数据不足。</p>')
+            continue
+        parts.append(f'<p class="note">{horizon} 个月持有期 · {item["start"]} 至 {item["end"]} · '
+                     f'{item["n"]} 个预测月 · {item["nonoverlapping_windows"]} 个互不重叠持有期</p>')
+        parts.append('<div class="tablewrap"><table class="ev"><thead><tr><th>模型</th>'
+                     '<th>RMSE</th><th>MAE</th><th>ΔRMSE</th><th>秩相关 IC</th></tr></thead><tbody>')
+        for key, label in names:
+            stats = item["models"][key]
+            parts.append(f'<tr><td>{label}</td><td>{fmt(stats["rmse_pp"])}</td><td>{fmt(stats["mae_pp"])}</td>'
+                         f'<td>{fmt(stats["delta_rmse_pp"], "+.2f")}</td><td>{fmt(stats["ic"], ".3f")}</td></tr>')
+        parts.append('</tbody></table></div>')
+        for key, label in contrasts:
+            pair = item.get("contrasts", {}).get(key)
+            if pair is None:
+                continue
+            ci = pair["delta_rmse_95pct_pp"]
+            uncertainty = (f'95% 区间 [{ci[0]:+.2f}, {ci[1]:+.2f}]'
+                           if ci else "样本不足以估计区块区间")
+            parts.append(f'<p class="note">{label}，RMSE 变化 '
+                         f'{pair["delta_rmse_pp"]:+.2f} 个百分点 · {uncertainty}</p>')
+    return "".join(parts)
 
 
 def _evidence():
-    p = Path(__file__).with_name("backtest.json")
-    if not p.exists():
-        return '<div class="fx">尚未生成回测结果，运行 <code>python backtest.py</code></div>'
-    d = json.loads(p.read_text(encoding="utf-8"))
-    ic, qs, fit, cal = d["ic"], d["quintiles"], d["fit"], d["calib"]
-    rows = "".join(
-        f"<tr><td>{name}</td>" +
-        "".join(f"<td>{ic[key][str(h)]:+.3f}</td>" for h in (63, 126, 252)) + "</tr>"
-        for key, name in [("V", "综合分"), ("A", "价格锚"), ("B", "成本锚"), ("C", "利率动量")])
-    qrows = "".join(f"<tr><td>Q{q['q']}</td><td>{q['n']}</td><td>{q['v']}</td>"
-                    f"<td>{q['fwd']:+.1f}%</td></tr>" for q in qs)
-    return f'''<div class="fx">
-<div style="color:#8b949e">样本 {d['range'][0]} ~ {d['range'][1]} · {d['n']} 个交易日 · 分位按滚动 10 年计算（无前视）</div>
-<table class="ev"><thead><tr><th>指标</th><th>3 月 IC</th><th>6 月 IC</th><th>12 月 IC</th></tr></thead>
-<tbody>{rows}</tbody></table>
-<div style="margin-top:14px;color:#8b949e">按综合分五分组，未来 12 个月平均收益</div>
-<table class="ev"><thead><tr><th>组</th><th>样本</th><th>V 均值</th><th>12 月收益</th></tr></thead>
-<tbody>{qrows}</tbody></table>
-<div style="margin-top:14px">
-拟合：ln(金价) = {fit['a']:.3f} + ({fit['b']:.3f}) × 实际利率 · R² = {fit['r2']:.3f} · {fit['window']} · n={fit['n']}<br>
-阈值：V 分位 P10 {cal['p10']} / P50 {cal['p50']} / P90 {cal['p90']} · V≥60 占 {cal['share_ge60']}%<br>
-当前：V {d['now']['V']}（价格分位 {d['now']['A']} · 成本分位 {d['now']['B']} · 利率动量 {d['now']['C']}）
-</div>
-<div style="margin-top:12px;color:#5b6673;font-size:11px">
-结论：综合分与未来收益正相关（12 月 IC {ic['V']['252']:+.2f}），但拆分看，贡献主要来自利率动量（{ic['C']['252']:+.2f}），
-价格锚单独是 {ic['A']['252']:+.2f}。也就是说这个分数更像“动量+估值”的混合体，不是纯价值锚。
-</div>
-</div>'''
+    path = Path(__file__).with_name("backtest.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if data.get("schema_version") != 3:
+        return '<div class="empty">尚无本版样本外结果，可运行 python backtest.py 生成。</div>'
+    parts = ['<p class="fx">同一张表内的模型共用训练月份和预测月份。误差单位为百分点，ΔRMSE 为相对表内基线的变化。</p>']
+    baseline = ("baseline", "估值＋动量基线")
+    tips = ("tips", "基线＋TIPS")
+    mean = ("mean", "训练期平均超额收益")
+    if data.get("gld_flow"):
+        parts.append(_evidence_table("GLD 季度净申赎", data["gld_flow"],
+                                     [mean, baseline, tips, ("gld", "基线＋GLD 净申赎"),
+                                      ("tips_gld", "基线＋TIPS＋GLD 净申赎")],
+                                     [("gld_given_tips", "已有 TIPS 时再加 GLD 净申赎")]))
+    if data.get("official_tips_interaction"):
+        parts.append(_evidence_table("央行购金与 TIPS 的交互", data["official_tips_interaction"],
+                                     [mean, baseline, tips, ("both", "基线＋TIPS＋央行购金"),
+                                      ("tips_official_interaction", "再加 TIPS 与央行购金的乘积")],
+                                     [("interaction_given_both", "加法模型再加交互项")]))
+    dollar_names = [("mean", "训练期平均超额收益"), baseline, ("dollar", "基线＋广义美元"), ("tips", "基线＋TIPS"),
+                    ("dollar_tips", "基线＋广义美元＋TIPS")]
+    if data.get("dollar_tips"):
+        parts.append(_evidence_table("广义美元与 TIPS · 现行指数", data["dollar_tips"], dollar_names,
+                                     [("dollar_given_tips", "已有 TIPS 时加入美元")]))
+    if data.get("dollar_tips_linked"):
+        parts.append(_evidence_table("广义美元与 TIPS · 旧新口径衔接", data["dollar_tips_linked"], dollar_names,
+                                     [("dollar_given_tips", "已有 TIPS 时加入美元")]))
+    parts.append(_evidence_table("央行购金与 TIPS", data["horizons"], [
+        baseline, ("tips", "基线＋TIPS"), ("official", "基线＋央行需求"), ("both", "基线＋央行需求＋TIPS")]))
+    return "".join(parts)
 
 
 def render_html(r, cfg):
+    f = r["factors"]
     price = r["spot"]["price"]
-    ladder = r.get("ladder", [])
-    cur = next((z for z in ladder
-                if (z["lo"] is None or price >= z["lo"]) and (z["hi"] is None or price < z["hi"])), None)
-    action = cur["action"] if cur else r["action"]
-    pos = cur["pos"] if cur else ""
-    color = cur["color"] if cur else r["color"]
-
-    add, trim = r.get("add_price"), r.get("trim_price")
-    add_gap, trim_gap = r.get("add_gap"), r.get("trim_gap")
-
-    why = {"重仓买入": "价格已进入历史最低分位，安全边际足够",
-           "买入": "价格偏低，可以建仓",
-           "加仓": "价格回到便宜区，适合加仓",
-           "持有": "不上不下，拿着等，不加不减",
-           "减仓": "价格偏贵，先落袋一部分",
-           "卖出": "明显偏贵，继续降仓位",
-           "清仓": "极端偏贵，只留观察仓"}.get(action, "")
-
-    add_txt = f"{add:,.0f}（{add_gap:+.1f}%）" if add else "—"
-    trim_txt = f"{trim:,.0f}（{trim_gap:+.1f}%）" if trim else "—"
+    color = r["color"]
+    quote = r["valuation_quote"]
+    anchor = f["real_anchor"]
+    basis = quote["spot_basis"]
+    momentum = f["momentum"]["return_pct"]
+    score = r["score"]
+    score_text = fmt(score, ".1f", " / 100")
+    source_rows = []
+    for source in r.get("sources", []):
+        info = " · ".join(f'{escape(str(it["src"]))} {escape(str(it.get("time") or ""))}'
+                          for it in source["items"]) or "数据缺失"
+        source_rows.append(f'<tr><td>{escape(source["name"])}</td><td>{info}</td></tr>')
+    ser = r["series"]
+    dates = ser["anchor_dates"]
+    value_chart = _spark(ser["anchor"], "#e6bf72", ref=50, dates=dates)
+    mom_chart = _spark(ser["momentum"], "#80aee0", ref=0, dates=dates, digits=1)
     js = JS.replace("__PERIOD__", str(r["interval"])).replace("__UPDATED__", str(r["updated_epoch"]))
-    r["anchors"] = cfg["anchors"]
-
-    srcs = r.get("sources", [])
-    bits = []
-    for s in srcs:
-        if not s["items"]:
-            continue
-        t, _ = _fresh(s["items"][0], r["interval"])
-        bits.append(f'{s["name"]} {t}')
-    src_txt = " · ".join(bits) if bits else "—"
-
-    d = r.get("delta")
-    delta_txt = ""
-    if d:
-        delta_txt = f'自 {d["since"]} 起：金价 {d["spot_pct"]:+.2f}%'
-        if d.get("score") is not None:
-            delta_txt += f' · 估值分 {d["score"]:+.1f}'
-
-    cn_chips = ""
-    if r["series"].get("cn"):
-        bits_cn = ['<span class="chip">新浪 AU0 日线</span>']
-        if r.get("shfe"):
-            bits_cn.append(f'<span class="chip">实时 nf_AU0 {r["shfe"]["price"]:,.1f}</span>')
-        if "shfe_premium" in r:
-            bits_cn.append(f'<span class="chip">内外溢价 {r["shfe_premium"]:+.2f}%</span>')
-        cn_chips = "".join(bits_cn)
-
-    return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+    cn_note = ""
+    if r.get("shfe_premium") is not None:
+        cn_note = (f'<div class="note">沪金期货相对折算现货的价差 {r["shfe_premium"]:+.2f}%。'
+                   '其中包含期现基差与报价时差。</div>')
+    percentile = fmt(anchor.get("pct"), ".1f", "%")
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta http-equiv="Cache-Control" content="no-store">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>黄金买卖决策</title><style>{CSS}</style></head><body><div class="wrap">
-<div class="top"><h1>黄金买卖决策</h1>
-  <div class="ts">更新 {r['ts'][11:]} · <b id="cd">{r['interval']}</b>s 后刷新</div></div>
-<div class="prog"><i id="pb" style="background:{color}"></i></div>
-<div class="stale" id="stale"></div>
-
-<div class="hero">
-  <div class="hl">现在该做什么</div>
-  <div class="ha" style="color:{color}">{action}</div>
-  <div class="hp">{why} · 目标仓位 <b style="color:#c9d1d9">{pos}</b></div>
-  <div class="hpd">{delta_txt}</div>
-  <div class="hrow">
-    <div><span>现价</span><b>{price:,.0f}</b></div>
-    <div><span>区间下沿</span><b class="g">{add_txt}</b></div>
-    <div><span>区间上沿</span><b class="r">{trim_txt}</b></div>
-    <div><span>估值分</span><b>{r['score']:.0f}</b></div>
-  </div>
-</div>
-
-<div class="panel">
-  <div class="phead"><div class="ptitle">价格与决策区间</div><div class="pnote">近一年 · 美元/盎司</div></div>
-  {_chart(r)}
-</div>
-
-<div class="panel">
-  <div class="phead"><div class="ptitle">国内金价 · 沪金主连</div><div class="pnote">元/克 · 近一年</div></div>
-  {_cn_chart(r)}
-  <div class="asrc">{cn_chips}</div>
-</div>
-
-<div class="panel">
-  <div class="phead"><div class="ptitle">操作阶梯</div><div class="pnote">绿色区间买入，红色区间卖出</div></div>
-  {_ladder(r)}
-</div>
-
-<div class="panel">
-  <div class="phead"><div class="ptitle">三个锚的读数</div><div class="pnote">节奏由最慢的一环决定</div></div>
-  {_anchors(r)}
-</div>
-
-<details class="panel">
-  <summary>历史依据 · 回测与拟合（点开）</summary>
-  {_evidence()}
-</details>
-
-<details class="panel">
-  <summary>锚定判定公式（点开）</summary>
-  {_formula(cfg)}
-</details>
-
-<div class="note">
-数据：{src_txt}<br>
-估值分 = 0.40×价格分位 + 0.20×成本分位 + 0.40×利率动量，央行 ±3 分。
-价格/成本分位按滚动 10 年计算，分位越高越便宜。仅供决策参考，非投资建议。
-</div>
-</div>
-<div class="tt" id="tt"></div>
-<script>{js}</script></body></html>'''
+<title>黄金估值监控</title><style>{CSS}
+h3{{font-size:13px;margin-top:12px;color:#b4c0cd}}summary{{cursor:pointer;font-weight:600}}
+.tablewrap{{overflow-x:auto}}.hrow b{{color:#e6edf3}}.ev td:first-child{{color:#aebbc8}}
+</style></head><body><div class="wrap">
+<header class="top"><h1>黄金估值监控</h1><div class="ts">{escape(r['ts'])} 北京时间 · <b id="cd">{r['interval']}</b>s</div></header>
+<div class="prog"><i id="pb" style="background:{color}"></i></div><div class="stale" id="stale"></div>
+<section class="hero"><div class="hl">实际金价 · 十年历史位置</div>
+<div class="ha" style="color:{color}">{escape(r["zone"])}</div>
+<div class="hrow"><div><span>估值分 · 高分较便宜</span><b>{score_text}</b></div>
+<div><span>实际金价历史分位</span><b>{percentile}</b></div>
+<div><span>12 个月金价动量</span><b>{fmt(momentum, "+.1f", "%")}</b></div>
+<div><span>现货 · 美元/盎司</span><b>{price:,.2f}</b></div></div></section>
+<section class="panel"><div class="phead"><h2 class="ptitle">COMEX 黄金连续期货</h2>
+<div class="pnote">近一年 · 美元/盎司</div></div>{_chart(r)}
+<div class="note">GC=F 估值报价 {fmt(quote["price"], ",.2f")} 美元/盎司 · {escape(quote["date"])}。虚线标示当前档位的期货价格边界。</div></section>
+<section class="panel"><div class="phead"><h2 class="ptitle">现货等值区间</h2><div class="pnote">美元/盎司</div></div>
+{_ladder(r)}<div class="note">按本次现货与期货报价比 {basis:.5f} 折算。人民币金额使用本次 USD/CNY，单位为元/克。</div></section>
+<section class="panel"><div class="phead"><h2 class="ptitle">估值与趋势</h2><div class="pnote">按月观察</div></div>
+<h3>实际金价估值分 · {score_text}</h3>{value_chart}
+<div class="note">金价除以当时可得的季调 CPI。历史分位取此前 120 个月末，估值分 = 100 − 历史分位。当前可比月数 {anchor['window_n']}。</div>
+<div class="note">CPI {fmt(anchor.get('cpi'), '.3f')} · {escape(anchor.get('cpi_asof') or '缺失')}</div>
+<h3>12 个月金价动量 · {fmt(momentum, '+.1f', '%')}</h3>{mom_chart}
+<div class="note">本次 GC=F 报价相对 12 个月前月末收盘的涨跌幅。</div></section>
+<section class="panel"><div class="phead"><h2 class="ptitle">利率、需求与成本参考</h2></div>{_references(r)}</section>
+<section class="panel"><div class="phead"><h2 class="ptitle">国内金价 · 沪金主连</h2><div class="pnote">近一年 · 元/克</div></div>
+{_cn_chart(r)}{cn_note}</section>
+<details class="panel"><summary>新增锚点的样本外检验</summary>{_evidence()}</details>
+<details class="panel"><summary>数据来源与观测时间</summary><table class="ev"><tbody>{''.join(source_rows)}</tbody></table></details>
+</div><div class="tt" id="tt"></div><script>{js}</script></body></html>"""
